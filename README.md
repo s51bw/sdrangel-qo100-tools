@@ -82,3 +82,44 @@ python3 rxtxsync.py --host 192.168.1.50 --port 8091 --verbose
 | `--once` | `false` | Run one sync iteration and exit |
 | `--verbose` | `false` | Print detailed discovery, status, and update logs |
 
+---
+
+## Keyboard PTT Audio Toggle (`ptt.py`)
+
+`ptt.py` provides a lightweight terminal-based Push-To-Talk (PTT) toggle for full-duplex SSB operation in SDRangel using the **SPACE** key.
+
+### How It Toggles
+
+Each press of the **SPACE** bar alternates between **TX** and **RX** states:
+
+- **TX Mode:** Enables the Tx SSB modulator's **Audio input** (`modAFInput = 3`) and mutes the Rx SSB demodulator's audio output (`audioMute = 1`).
+- **RX Mode:** Unmutes the Rx SSB demodulator's audio output (`audioMute = 0`) and disables the Tx SSB modulator's **Audio input** (`modAFInput = 0`).
+
+*(Note: Keep the terminal window running `ptt.py` focused when pressing **SPACE**. Press `q` or `Ctrl+C` to exit.)*
+
+### `ptt.py` Usage Examples
+
+Start with automatic Rx/Tx device set and SSB channel discovery:
+
+    python3 ptt.py --verbose
+
+Explicitly specify Rx and Tx device set and channel indices:
+
+    python3 ptt.py --rx-device-set 0 --rx-channel 0 --tx-device-set 1 --tx-channel 0 --verbose
+
+Connect to SDRangel on a remote host or custom port:
+
+    python3 ptt.py --host 192.168.1.50 --port 8091
+
+### `ptt.py` CLI Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--host` | `localhost` | SDRangel REST API host |
+| `--port` | `8091` | SDRangel REST API port |
+| `--rx-device-set` | auto | Override Rx device set index |
+| `--rx-channel` | auto | Override Rx demodulator channel index |
+| `--tx-device-set` | auto | Override Tx device set index |
+| `--tx-channel` | auto | Override Tx modulator channel index |
+| `--channel-hint` | `ssb` | Preferred channel type substring during auto-discovery |
+| `--verbose` | `false` | Print detailed REST `PATCH` logs on each toggle |
