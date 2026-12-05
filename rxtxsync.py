@@ -1,287 +1,358 @@
 #!/usr/bin/env python3
 """
-Sync R0 SSB demod inputFrequencyOffset -> T1 SSB mod inputFrequencyOffset (with optional offset)
-and align R1 device center frequency to R0 device center frequency.
+General Rx/Tx frequency and offset synchronizer for SDRangel.
 
-Config options at top of file. Use --offset to add a fixed Hz offset to the shift applied to Tx.
-
-Andrej S51BW 2025-09-14
-
-rxtxsync.py - robust version
-
-- Mirrors R0 SSB demodulator inputFrequencyOffset -> T1 SSB modulator inputFrequencyOffset
-  (with an optional fixed offset).
-- Aligns R1 device center frequency with R0 device center frequency.
-- Handles LimeSDR / USRP and other device JSON shapes by discovering the right keys.
-- If the SDRangel server is unreachable, retries every 10 seconds until it comes back.
+- Auto-discovers Rx / Tx device sets and demod / mod channels (with CLI overrides).
+- Mirrors Rx channel inputFrequencyOffset -> Tx channel inputFrequencyOffset (with optional --offset).
+- Aligns R1 device centerFrequency to R0 device centerFrequency (checking settings, then report).
 """
 
-import requests
 import argparse
 import time
 from datetime import datetime
+import requests
 
-# ---------------------------
-# Defaults (tweak here if needed)
-# ---------------------------
 SDRANGEL_HOST = "localhost"
 SDRANGEL_PORT = 8091
 
-R0_DEVICE_SET = 0     # Rx device set index (R0)
-R0_CHANNEL = 0        # Rx channel index (SSB demodulator)
-
-R1_DEVICE_SET = 1     # Device set to align center frequency with R0
-
-T1_DEVICE_SET = 1     # Tx device set (hosts SSB modulator)
-T1_CHANNEL = 0        # Tx channel index (SSB modulator)
-
-SYNC_DELAY = 0.3      # seconds between normal sync iterations
-RECONNECT_DELAY = 10  # seconds to wait when server is unreachable
-
-REQUEST_TIMEOUT = 5   # seconds for HTTP requests
-# ---------------------------
+SYNC_DELAY = 0.3
+RECONNECT_DELAY = 10
+REQUEST_TIMEOUT = 5
 
 
-def http_url(path):
+def now_ts() -> str:
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def http_url(path: str) -> str:
     return f"http://{SDRANGEL_HOST}:{SDRANGEL_PORT}{path}"
 
 
-def find_center_freq_path(dev_data):
-    """
-    Return (container_dict, key) where container_dict[key] == centerFrequency.
-    Checks common keys first, then does a recursive search.
-    """
-    candidates = [
-        ("limeSdrInputSettings", "centerFrequency"),
-        ("limeSdrOutputSettings", "centerFrequency"),
-        ("usrpInputSettings", "centerFrequency"),
-        ("usrpOutputSettings", "centerFrequency"),
-        ("centerFrequency", None),  # top-level numeric centerFrequency
-    ]
+def get_json(path: str):
+    r = requests.get(http_url(path), timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    return r.json()
 
-    for k, subk in candidates:
-        if subk is None:
-            if k in dev_data:
-                return dev_data, k
+
+def patch_json(path: str, payload: dict):
+    r = requests.patch(http_url(path), json=payload, timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    return r.json()
+
+
+def fetch_devicesets_map(verbose: bool = False):
+    """
+    Query /sdrangel/devicesets and return:
+      - rx_indices: list of Rx device set indices
+      - tx_indices: list of Tx device set indices
+      - sets_by_idx: dict mapping deviceSet index -> entry dict (includes 'channels')
+    """
+    data = get_json("/sdrangel/devicesets")
+    rx_sets = []
+    tx_sets = []
+    sets_by_idx = {}
+
+    raw_sets = data.get("deviceSets") if isinstance(data, dict) else None
+    if not isinstance(raw_sets, list):
+        return [], [], {}
+
+    for idx, entry in enumerate(raw_sets):
+        if not isinstance(entry, dict):
+            continue
+        ds_index = entry.get("index", idx)
+        sets_by_idx[ds_index] = entry
+        sampling_dev = entry.get("samplingDevice")
+        direction = sampling_dev.get("direction") if isinstance(sampling_dev, dict) else None
+        if direction == 1:
+            tx_sets.append(ds_index)
         else:
-            if k in dev_data and isinstance(dev_data[k], dict) and subk in dev_data[k]:
-                return dev_data[k], subk
+            rx_sets.append(ds_index)
 
-    # Generic recursive search for a 'centerFrequency' key in nested dicts
-    stack = [dev_data]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            if "centerFrequency" in node:
-                return node, "centerFrequency"
-            for v in node.values():
-                if isinstance(v, dict):
-                    stack.append(v)
-                elif isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, dict):
-                            stack.append(item)
-    return None, None
+    if verbose:
+        print(f"[{now_ts()}] Discovered device sets -> Rx: {rx_sets}, Tx: {tx_sets}")
+    return rx_sets, tx_sets, sets_by_idx
 
 
-def get_device_settings(device_set):
-    url = http_url(f"/sdrangel/deviceset/{device_set}/device/settings")
-    r = requests.get(url, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+def find_channel_settings_key(channel_json: dict, role: str = "demod", kind_hint: str = "ssb"):
+    if not isinstance(channel_json, dict):
+        return None
 
-
-def set_device_settings(device_set, dev_data):
-    url = http_url(f"/sdrangel/deviceset/{device_set}/device/settings")
-    r = requests.patch(url, json=dev_data, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
-
-
-def set_device_center_frequency_if_changed(device_set, new_center_freq, verbose=False):
-    """
-    Fetch device settings, discover where centerFrequency is stored, update it and PATCH
-    only if the value changed.
-    """
-    dev_data = get_device_settings(device_set)
-    container, key = find_center_freq_path(dev_data)
-    if container is None:
-        raise KeyError(f"Cannot find centerFrequency in device settings for deviceSet {device_set}")
-
-    current = container.get(key)
-    if current != new_center_freq:
-        container[key] = new_center_freq
-        set_device_settings(device_set, dev_data)
-        if verbose:
-            print(f"[{now_ts()}] Updated deviceSet {device_set} centerFrequency: {current} -> {new_center_freq}")
-        return True
-    return False
-
-
-def get_channel_settings(device_set, channel):
-    url = http_url(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
-    r = requests.get(url, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
-
-
-def set_channel_settings(device_set, channel, channel_data):
-    url = http_url(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
-    r = requests.patch(url, json=channel_data, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
-
-
-def find_channel_settings_key(channel_json, role='demod', kind_hint='ssb'):
-    """
-    Find the key in channel JSON that corresponds to the settings we need.
-    role: 'demod' or 'mod' (searches for keys ending with 'DemodSettings' or 'ModSettings')
-    kind_hint: e.g. 'ssb' to prefer SSB-specific keys.
-    Returns the exact key name (case preserved) or None.
-    """
     role_part = role.lower()
-    # Collect candidate keys
-    candidates = []
-    for k in channel_json.keys():
-        lk = k.lower()
-        if lk.endswith('settings') and role_part in lk:
-            candidates.append(k)
-    # Prefer those containing kind_hint
+    candidates = [
+        k for k, v in channel_json.items()
+        if isinstance(v, dict) and k.lower().endswith("settings") and role_part in k.lower()
+    ]
     if kind_hint:
         for k in candidates:
             if kind_hint.lower() in k.lower():
                 return k
     if candidates:
         return candidates[0]
-    # If nothing found, try any '*Settings' key (last resort)
-    for k in channel_json.keys():
-        if k.lower().endswith('settings'):
+
+    for k, v in channel_json.items():
+        if isinstance(v, dict) and k.lower().endswith("settings") and "inputFrequencyOffset" in v:
             return k
+
     return None
 
 
-def get_rx_ssb_shift(device_set=R0_DEVICE_SET, channel=R0_CHANNEL):
-    """Return the Rx SSB demodulator inputFrequencyOffset (Hz)."""
-    data = get_channel_settings(device_set, channel)
-    demod_key = find_channel_settings_key(data, role='demod', kind_hint='ssb')
+def discover_channel(device_set: int, sets_by_idx: dict, role: str = "demod", kind_hint: str = "ssb") -> int:
+    """
+    Find a matching channel index inside a device set using the channel list from /sdrangel/devicesets
+    (or /sdrangel/deviceset/{device_set}), falling back to probing channel settings.
+    """
+    entry = sets_by_idx.get(device_set)
+    if not isinstance(entry, dict) or "channels" not in entry:
+        entry = get_json(f"/sdrangel/deviceset/{device_set}")
+
+    channels = entry.get("channels") if isinstance(entry, dict) else None
+    role_part = role.lower()
+    hint_part = kind_hint.lower() if kind_hint else ""
+
+    if isinstance(channels, list) and channels:
+        scored = []
+        for idx, ch in enumerate(channels):
+            if not isinstance(ch, dict):
+                continue
+            ch_idx = ch.get("index", idx)
+            ch_type = str(ch.get("id") or ch.get("channelType") or "").lower()
+            score = 0
+            if role_part in ch_type:
+                score += 10
+            if hint_part and hint_part in ch_type:
+                score += 20
+            if score > 0:
+                scored.append((score, ch_idx))
+
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            return scored[0][1]
+
+        for idx, ch in enumerate(channels):
+            ch_idx = ch.get("index", idx) if isinstance(ch, dict) else idx
+            ch_json = get_json(f"/sdrangel/deviceset/{device_set}/channel/{ch_idx}/settings")
+            if find_channel_settings_key(ch_json, role=role, kind_hint=kind_hint) is not None:
+                return ch_idx
+
+    # Fallback: probe sequential channel indices 0..15 until 404
+    for ch_idx in range(16):
+        try:
+            ch_json = get_json(f"/sdrangel/deviceset/{device_set}/channel/{ch_idx}/settings")
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                break
+            raise
+        if find_channel_settings_key(ch_json, role=role, kind_hint=kind_hint) is not None:
+            return ch_idx
+
+    raise KeyError(f"No {role} channel with inputFrequencyOffset found in deviceSet {device_set}")
+
+
+def find_center_freq_container(dev_data: dict):
+    if not isinstance(dev_data, dict):
+        return None, None
+
+    hw_type = dev_data.get("deviceHwType")
+    preferred_keys = []
+    if isinstance(hw_type, str) and hw_type:
+        base = hw_type[0].lower() + hw_type[1:]
+        preferred_keys.extend([f"{base}InputSettings", f"{base}OutputSettings"])
+
+    preferred_keys.extend([
+        "limeSdrInputSettings",
+        "limeSdrOutputSettings",
+        "usrpInputSettings",
+        "usrpOutputSettings",
+    ])
+
+    seen = set()
+    for key in preferred_keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        block = dev_data.get(key)
+        if isinstance(block, dict) and "centerFrequency" in block:
+            return key, block
+
+    for key, val in dev_data.items():
+        if key.endswith("Settings") and isinstance(val, dict) and "centerFrequency" in val:
+            return key, val
+
+    if "centerFrequency" in dev_data:
+        return None, dev_data
+
+    return None, None
+
+
+def extract_center_frequency(payload: dict):
+    _, container = find_center_freq_container(payload)
+    if container is not None and "centerFrequency" in container:
+        return container["centerFrequency"]
+    return None
+
+
+def get_device_center_frequency(device_set: int):
+    dev_settings = get_json(f"/sdrangel/deviceset/{device_set}/device/settings")
+    freq = extract_center_frequency(dev_settings)
+    if freq is not None:
+        return freq, dev_settings
+
+    dev_report = get_json(f"/sdrangel/deviceset/{device_set}/device/report")
+    freq = extract_center_frequency(dev_report)
+    if freq is not None:
+        return freq, dev_settings
+
+    raise KeyError(f"Cannot find centerFrequency in settings or report for deviceSet {device_set}")
+
+
+def get_rx_shift(device_set: int, channel: int):
+    data = get_json(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
+    demod_key = find_channel_settings_key(data, role="demod", kind_hint="ssb")
     if demod_key is None:
-        raise KeyError(f"Cannot find SSB demodulator settings in deviceSet {device_set} channel {channel}")
+        raise KeyError(f"Cannot find demod settings in deviceSet {device_set} channel {channel}")
     settings = data[demod_key]
     if "inputFrequencyOffset" not in settings:
-        raise KeyError("inputFrequencyOffset not present in demod settings")
+        raise KeyError(f"inputFrequencyOffset not in {demod_key}")
     return settings["inputFrequencyOffset"]
 
 
-def set_tx_ssb_shift_if_changed(shift_hz, device_set=T1_DEVICE_SET, channel=T1_CHANNEL, verbose=False):
-    """
-    Fetch full channel JSON for Tx, update SSB modulator 'inputFrequencyOffset' and PATCH if changed.
-    """
-    data = get_channel_settings(device_set, channel)
-    mod_key = find_channel_settings_key(data, role='mod', kind_hint='ssb')
+def set_tx_shift_if_changed(device_set: int, channel: int, shift_hz: int, deadband_hz: int = 0, verbose: bool = False) -> bool:
+    data = get_json(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
+    mod_key = find_channel_settings_key(data, role="mod", kind_hint="ssb")
     if mod_key is None:
-        raise KeyError(f"Cannot find SSB modulator settings in deviceSet {device_set} channel {channel}")
+        raise KeyError(f"Cannot find mod settings in deviceSet {device_set} channel {channel}")
     settings = data[mod_key]
     current = settings.get("inputFrequencyOffset")
-    if current != shift_hz:
-        settings["inputFrequencyOffset"] = shift_hz
-        # send whole object back
-        set_channel_settings(device_set, channel, data)
+
+    if current is None or abs(current - shift_hz) > deadband_hz:
+        payload = {mod_key: {"inputFrequencyOffset": shift_hz}}
+        if "channelType" in data:
+            payload["channelType"] = data["channelType"]
+        if "tx" in data:
+            payload["tx"] = data["tx"]
+        patch_json(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings", payload)
         if verbose:
-            print(f"[{now_ts()}] Updated T{device_set}:{channel} SSBMod inputFrequencyOffset: {current} -> {shift_hz}")
+            print(f"[{now_ts()}] Updated T{device_set}:{channel} {mod_key}.inputFrequencyOffset: {current} -> {shift_hz}")
         return True
     return False
 
 
-def now_ts():
-    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+def set_device_center_frequency_if_changed(device_set: int, target_freq, deadband_hz: int = 0, verbose: bool = False) -> bool:
+    if target_freq is None:
+        raise ValueError("Target centerFrequency is None")
+
+    dev_settings = get_json(f"/sdrangel/deviceset/{device_set}/device/settings")
+    wrapper_key, container = find_center_freq_container(dev_settings)
+    if container is None:
+        raise KeyError(f"Cannot find centerFrequency settings container for deviceSet {device_set}")
+
+    current = container.get("centerFrequency")
+    if current is None or abs(current - target_freq) > deadband_hz:
+        payload = {"centerFrequency": target_freq} if wrapper_key is None else {wrapper_key: {"centerFrequency": target_freq}}
+        if "deviceHwType" in dev_settings:
+            payload["deviceHwType"] = dev_settings["deviceHwType"]
+        if "tx" in dev_settings:
+            payload["tx"] = dev_settings["tx"]
+        patch_json(f"/sdrangel/deviceset/{device_set}/device/settings", payload)
+        if verbose:
+            label = f"{wrapper_key}.centerFrequency" if wrapper_key else "centerFrequency"
+            print(f"[{now_ts()}] Updated deviceSet {device_set} {label}: {current} -> {target_freq}")
+        return True
+    return False
 
 
-def mirror_and_align_once(offset_hz=0, verbose=False):
-    """
-    Do one iteration: read Rx shift, set Tx shift (with offset), align R1 center freq to R0 center freq.
-    """
-    # get Rx shift
-    shift = get_rx_ssb_shift(R0_DEVICE_SET, R0_CHANNEL)
-    applied_shift = int(shift + offset_hz)
+def resolve_targets(args, verbose: bool = False):
+    rx_sets, tx_sets, sets_by_idx = fetch_devicesets_map(verbose=verbose)
 
-    # get R0 center frequency
-    dev0 = get_device_settings(R0_DEVICE_SET)
-    cont0, key0 = find_center_freq_path(dev0)
-    if cont0 is None:
-        raise KeyError(f"Cannot find centerFrequency for deviceSet {R0_DEVICE_SET}")
-    r0_center = cont0.get(key0)
+    r0_ds = args.r0_device_set if args.r0_device_set is not None else (rx_sets[0] if rx_sets else 0)
+    t1_ds = args.t1_device_set if args.t1_device_set is not None else (tx_sets[0] if tx_sets else (1 if r0_ds == 0 else 0))
+    r1_ds = args.r1_device_set if args.r1_device_set is not None else t1_ds
 
-    # apply TX shift if changed
-    tx_changed = set_tx_ssb_shift_if_changed(applied_shift, T1_DEVICE_SET, T1_CHANNEL, verbose=verbose)
+    r0_ch = args.r0_channel if args.r0_channel is not None else discover_channel(r0_ds, sets_by_idx, role="demod", kind_hint=args.channel_hint)
+    t1_ch = args.t1_channel if args.t1_channel is not None else discover_channel(t1_ds, sets_by_idx, role="mod", kind_hint=args.channel_hint)
 
-    # align R1 center frequency if changed
-    r1_changed = set_device_center_frequency_if_changed(R1_DEVICE_SET, r0_center, verbose=verbose)
+    return r0_ds, r0_ch, r1_ds, t1_ds, t1_ch
+
+
+def run_once(targets, offset_hz: int = 0, deadband_hz: int = 0, verbose: bool = False):
+    r0_ds, r0_ch, r1_ds, t1_ds, t1_ch = targets
+
+    shift = get_rx_shift(r0_ds, r0_ch)
+    applied_shift = int(round(shift + offset_hz))
+    r0_center, _ = get_device_center_frequency(r0_ds)
+
+    tx_changed = set_tx_shift_if_changed(t1_ds, t1_ch, applied_shift, deadband_hz=deadband_hz, verbose=verbose)
+    r1_changed = set_device_center_frequency_if_changed(r1_ds, r0_center, deadband_hz=deadband_hz, verbose=verbose)
 
     if verbose:
         ts = now_ts()
-        print(f"[{ts}] Rx shift={shift} Hz | offset={offset_hz} Hz | applied={applied_shift} Hz | R0 center={r0_center} Hz")
+        print(
+            f"[{ts}] R0={r0_ds}:{r0_ch} shift={shift} Hz | offset={offset_hz} Hz -> "
+            f"T1={t1_ds}:{t1_ch} shift={applied_shift} Hz | R0 center={r0_center} Hz -> R1={r1_ds}"
+        )
         if tx_changed:
-            print(f"[{ts}] ✅ Applied shift to T{T1_DEVICE_SET}:{T1_CHANNEL}")
+            print(f"[{ts}] Applied shift to T{t1_ds}:{t1_ch}")
         if r1_changed:
-            print(f"[{ts}] ✅ Aligned R{R1_DEVICE_SET} center frequency to R0")
+            print(f"[{ts}] Aligned R{r1_ds} center frequency to R0")
 
 
-def main_loop(offset_hz=0, delay=SYNC_DELAY, once=False, verbose=False):
-    """
-    Main loop with reconnect handling:
-    - On connection/timeout errors, sleep RECONNECT_DELAY seconds and retry indefinitely.
-    - On other exceptions, print error and retry after RECONNECT_DELAY.
-    """
-    while True:
-        try:
-            mirror_and_align_once(offset_hz=offset_hz, verbose=verbose)
-            if once:
-                return
-            time.sleep(delay)
-        except (requests.ConnectionError, requests.Timeout) as e:
-            # server likely down / unreachable
-            print(f"[ERROR] SDRangel unreachable: {e}. Retrying in {RECONNECT_DELAY} s...")
-            time.sleep(RECONNECT_DELAY)
-        except requests.HTTPError as e:
-            # unexpected HTTP response (400/500). Print error and retry after delay.
+def main_loop(args):
+    targets = None
+    try:
+        while True:
             try:
-                status = e.response.status_code
-                text = e.response.text
-            except Exception:
-                status = None
-                text = None
-            print(f"[ERROR] HTTP error: {status} - {text}. Retrying in {RECONNECT_DELAY} s...")
-            time.sleep(RECONNECT_DELAY)
-        except KeyboardInterrupt:
-            print("Stopped by user")
-            return
-        except Exception as e:
-            # generic catch-all: print and retry after delay
-            print(f"[ERROR] Unexpected error: {e}. Retrying in {RECONNECT_DELAY} s...")
-            time.sleep(RECONNECT_DELAY)
+                if targets is None:
+                    targets = resolve_targets(args, verbose=args.verbose)
+                    if args.verbose:
+                        r0_ds, r0_ch, r1_ds, t1_ds, t1_ch = targets
+                        print(f"[{now_ts()}] Active mapping: R0={r0_ds}:{r0_ch}, R1={r1_ds}, T1={t1_ds}:{t1_ch}")
 
-def parse_args_and_run():
-    global SDRANGEL_HOST, SDRANGEL_PORT, SYNC_DELAY  # must come first
+                run_once(targets, offset_hz=args.offset, deadband_hz=args.deadband, verbose=args.verbose)
+                if args.once:
+                    return
+                time.sleep(args.delay)
+            except (requests.ConnectionError, requests.Timeout) as e:
+                targets = None
+                print(f"[ERROR] SDRangel unreachable: {e}. Retrying in {RECONNECT_DELAY} s...")
+                time.sleep(RECONNECT_DELAY)
+            except requests.HTTPError as e:
+                targets = None
+                status = e.response.status_code if e.response is not None else None
+                text = e.response.text if e.response is not None else None
+                req_url = e.response.url if e.response is not None else ""
+                print(f"[ERROR] HTTP {status} on {req_url}: {text}. Retrying in {RECONNECT_DELAY} s...")
+                time.sleep(RECONNECT_DELAY)
+            except Exception as e:
+                targets = None
+                print(f"[ERROR] Unexpected error: {e}. Retrying in {RECONNECT_DELAY} s...")
+                time.sleep(RECONNECT_DELAY)
+    except KeyboardInterrupt:
+        print("\nStopped by user")
 
-    p = argparse.ArgumentParser(description="Mirror R0 SSB shift -> T1 SSB and align R1 center frequency.")
-    p.add_argument("--offset", type=int, default=0, help="Fixed Hz offset to add to Rx shift before applying to Tx.")
+
+def parse_args():
+    global SDRANGEL_HOST, SDRANGEL_PORT
+
+    p = argparse.ArgumentParser(description="General Rx/Tx frequency and offset synchronizer for SDRangel.")
+    p.add_argument("--offset", type=int, default=0, help="Fixed Hz offset added to Rx shift before applying to Tx.")
+    p.add_argument("--deadband", type=int, default=0, help="Ignore changes smaller than or equal to this many Hz.")
     p.add_argument("--host", type=str, default=SDRANGEL_HOST, help="SDRangel host (default: localhost).")
-    p.add_argument("--port", type=int, default=SDRANGEL_PORT, help="SDRangel Reverse API port (default: 8091).")
+    p.add_argument("--port", type=int, default=SDRANGEL_PORT, help="SDRangel REST API port (default: 8091).")
     p.add_argument("--delay", type=float, default=SYNC_DELAY, help="Sync delay in seconds (default: 0.3).")
+    p.add_argument("--r0-device-set", type=int, default=None, help="Override Rx device set index.")
+    p.add_argument("--r0-channel", type=int, default=None, help="Override Rx channel index.")
+    p.add_argument("--r1-device-set", type=int, default=None, help="Override frequency-aligned device set index.")
+    p.add_argument("--t1-device-set", type=int, default=None, help="Override Tx device set index.")
+    p.add_argument("--t1-channel", type=int, default=None, help="Override Tx channel index.")
+    p.add_argument("--channel-hint", type=str, default="ssb", help="Preferred channel type substring (default: ssb).")
     p.add_argument("--once", action="store_true", help="Run one iteration and exit.")
     p.add_argument("--verbose", action="store_true", help="Verbose logging to stdout.")
     args = p.parse_args()
 
     SDRANGEL_HOST = args.host
     SDRANGEL_PORT = args.port
-    SYNC_DELAY = args.delay
-
-    if args.verbose:
-        print(f"[{now_ts()}] Starting rxtxsync (host={SDRANGEL_HOST}, port={SDRANGEL_PORT})")
-
-    main_loop(offset_hz=args.offset, delay=SYNC_DELAY, once=args.once, verbose=args.verbose)
-
+    return args
 
 
 if __name__ == "__main__":
-    parse_args_and_run()
+    main_loop(parse_args())
