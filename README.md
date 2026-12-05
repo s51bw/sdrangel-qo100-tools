@@ -92,20 +92,24 @@ python3 rxtxsync.py --host 192.168.1.50 --port 8091 --verbose
 
 Each press of the **SPACE** bar alternates between **TX** and **RX** states:
 
-- **TX Mode:** Enables the Tx SSB modulator's **Audio input** (`modAFInput = 3`) and mutes the Rx SSB demodulator's audio output (`audioMute = 1`).
-- **RX Mode:** Unmutes the Rx SSB demodulator's audio output (`audioMute = 0`) and disables the Tx SSB modulator's **Audio input** (`modAFInput = 0`).
+- **TX Mode:** Enables the Tx SSB modulator's **Audio input** (`modAFInput = 3`). By default, the Rx SSB demodulator audio stays active so you can monitor your own satellite downlink; pass `--mute-rx` to also mute Rx audio output (`audioMute = 1`) during TX.
+- **RX Mode:** Disables the Tx SSB modulator's **Audio input** (`modAFInput = 0`). If `--mute-rx` is enabled, unmutes the Rx SSB demodulator audio output (`audioMute = 0`).
 
 *(Note: Keep the terminal window running `ptt.py` focused when pressing **SPACE**. Press `q` or `Ctrl+C` to exit.)*
 
 ### `ptt.py` Usage Examples
 
-Start with automatic Rx/Tx device set and SSB channel discovery:
+Start with default full-duplex satellite downlink monitoring (RX audio remains active during TX):
 
     python3 ptt.py --verbose
 
+Mute RX demodulator audio output while transmitting (`--mute-rx`):
+
+    python3 ptt.py --mute-rx --verbose
+
 Explicitly specify Rx and Tx device set and channel indices:
 
-    python3 ptt.py --rx-device-set 0 --rx-channel 0 --tx-device-set 1 --tx-channel 0 --verbose
+    python3 ptt.py --mute-rx --rx-device-set 0 --rx-channel 0 --tx-device-set 1 --tx-channel 0 --verbose
 
 Connect to SDRangel on a remote host or custom port:
 
@@ -117,9 +121,11 @@ Connect to SDRangel on a remote host or custom port:
 | :--- | :--- | :--- |
 | `--host` | `localhost` | SDRangel REST API host |
 | `--port` | `8091` | SDRangel REST API port |
-| `--rx-device-set` | auto | Override Rx device set index |
-| `--rx-channel` | auto | Override Rx demodulator channel index |
+| `--mute-rx` | `false` | Mute RX SSB demodulator audio output during TX and unmute on RX |
+| `--rx-device-set` | auto | Override Rx device set index (used with `--mute-rx`) |
+| `--rx-channel` | auto | Override Rx demodulator channel index (used with `--mute-rx`) |
 | `--tx-device-set` | auto | Override Tx device set index |
 | `--tx-channel` | auto | Override Tx modulator channel index |
 | `--channel-hint` | `ssb` | Preferred channel type substring during auto-discovery |
 | `--verbose` | `false` | Print detailed REST `PATCH` logs on each toggle |
+Commit and Push

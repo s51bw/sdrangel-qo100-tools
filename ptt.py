@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Keyboard SPACE PTT toggle for SDRangel (Rx SSBDemod audio <-> Tx SSBMod Audio input).
+Keyboard SPACE PTT toggle for SDRangel (Tx SSBMod Audio input, with optional Rx SSBDemod audio mute).
 
 Press SPACE to toggle:
-  - TX mode: Enable Tx SSBMod Audio input (modAFInput = 3), mute Rx SSBDemod audio (audioMute = 1).
-  - RX mode: Enable Rx SSBDemod audio (audioMute = 0), disable Tx SSBMod Audio input (modAFInput = 0).
+  - TX mode: Enable Tx SSBMod Audio input (modAFInput = 3).
+             If --mute-rx is set, also mute Rx SSBDemod audio (audioMute = 1).
+  - RX mode: Disable Tx SSBMod Audio input (modAFInput = 0).
+             If --mute-rx is set, also unmute Rx SSBDemod audio (audioMute = 0).
 Press 'q' or Ctrl+C to quit.
 """
 
@@ -163,22 +165,43 @@ def set_tx_audio_input(device_set: int, channel: int, kind_hint: str, enabled: b
 
 def resolve_channels(args):
     rx_sets, tx_sets, sets_by_idx = discover_devicesets()
-    rx_ds = args.rx_device_set if args.rx_device_set is not None else (rx_sets[0] if rx_sets else 0)
     tx_ds = args.tx_device_set if args.tx_device_set is not None else (tx_sets[0] if tx_sets else 1)
-    rx_ch = args.rx_channel if args.rx_channel is not None else discover_channel(rx_ds, sets_by_idx, "demod", args.channel_hint)
     tx_ch = args.tx_channel if args.tx_channel is not None else discover_channel(tx_ds, sets_by_idx, "mod", args.channel_hint)
+
+    if args.mute_rx:
+        rx_ds = args.rx_device_set if args.rx_device_set is not None else (rx_sets[0] if rx_sets else 0)
+        rx_ch = args.rx_channel if args.rx_channel is not None else discover_channel(rx_ds, sets_by_idx, "demod", args.channel_hint)
+    else:
+        rx_ds, rx_ch = None, None
+
     return rx_ds, rx_ch, tx_ds, tx_ch
 
 
-def apply_ptt_state(tx_active: bool, rx_ds: int, rx_ch: int, tx_ds: int, tx_ch: int, kind_hint: str, verbose: bool):
+def apply_ptt_state(
+    tx_active: bool,
+    rx_ds,
+    rx_ch,
+    tx_ds: int,
+    tx_ch: int,
+    kind_hint: str,
+    mute_rx: bool,
+    verbose: bool,
+):
     if tx_active:
         set_tx_audio_input(tx_ds, tx_ch, kind_hint=kind_hint, enabled=True, verbose=verbose)
-        set_rx_audio_muted(rx_ds, rx_ch, kind_hint=kind_hint, muted=True, verbose=verbose)
-        print(f"\r[{now_ts()}] MODE: TX (TX Audio input ON, RX audio MUTED)   ", flush=True)
+        if mute_rx:
+            set_rx_audio_muted(rx_ds, rx_ch, kind_hint=kind_hint, muted=True, verbose=verbose)
+            print(f"\r[{now_ts()}] MODE: TX (TX Audio input ON, RX audio MUTED)        ", flush=True)
+        else:
+            print(f"\r[{now_ts()}] MODE: TX (TX Audio input ON, RX monitor active)   ", flush=True)
     else:
-        set_rx_audio_muted(rx_ds, rx_ch, kind_hint=kind_hint, muted=False, verbose=verbose)
+        if mute_rx:
+            set_rx_audio_muted(rx_ds, rx_ch, kind_hint=kind_hint, muted=False, verbose=verbose)
         set_tx_audio_input(tx_ds, tx_ch, kind_hint=kind_hint, enabled=False, verbose=verbose)
-        print(f"\r[{now_ts()}] MODE: RX (RX audio ON, TX Audio input OFF)  ", flush=True)
+        if mute_rx:
+            print(f"\r[{now_ts()}] MODE: RX (RX audio ON, TX Audio input OFF)       ", flush=True)
+        else:
+            print(f"\r[{now_ts()}] MODE: RX (TX Audio input OFF)                    ", flush=True)
 
 
 def read_single_key() -> str:
@@ -194,11 +217,12 @@ def read_single_key() -> str:
 def main():
     global SDRANGEL_HOST, SDRANGEL_PORT
 
-    parser = argparse.ArgumentParser(description="Toggle SDRangel TX SSB Audio input and RX SSB audio on SPACE key press.")
+    parser = argparse.ArgumentParser(description="Toggle SDRangel TX SSB Audio input (and optionally RX audio mute) on SPACE.")
     parser.add_argument("--host", type=str, default=SDRANGEL_HOST, help="SDRangel REST API host (default: localhost)")
     parser.add_argument("--port", type=int, default=SDRANGEL_PORT, help="SDRangel REST API port (default: 8091)")
-    parser.add_argument("--rx-device-set", type=int, default=None, help="Override Rx device set index")
-    parser.add_argument("--rx-channel", type=int, default=None, help="Override Rx demodulator channel index")
+    parser.add_argument("--mute-rx", action="store_true", help="Also mute RX SSB demodulator audio during TX")
+    parser.add_argument("--rx-device-set", type=int, default=None, help="Override Rx device set index (used with --mute-rx)")
+    parser.add_argument("--rx-channel", type=int, default=None, help="Override Rx demodulator channel index (used with --mute-rx)")
     parser.add_argument("--tx-device-set", type=int, default=None, help="Override Tx device set index")
     parser.add_argument("--tx-channel", type=int, default=None, help="Override Tx modulator channel index")
     parser.add_argument("--channel-hint", type=str, default="ssb", help="Channel type hint (default: ssb)")
@@ -209,8 +233,12 @@ def main():
     SDRANGEL_PORT = args.port
 
     rx_ds, rx_ch, tx_ds, tx_ch = resolve_channels(args)
-    print(f"Mapped Rx={rx_ds}:{rx_ch} (demod audioMute) <-> Tx={tx_ds}:{tx_ch} (mod modAFInput)")
-    print("Press SPACE to toggle TX Audio input / RX audio, 'q' or Ctrl+C to exit.")
+    if args.mute_rx:
+        print(f"Mapped Rx={rx_ds}:{rx_ch} (demod audioMute) <-> Tx={tx_ds}:{tx_ch} (mod modAFInput)")
+        print("Press SPACE to toggle TX Audio input / RX audio mute, 'q' or Ctrl+C to exit.")
+    else:
+        print(f"Mapped Tx={tx_ds}:{tx_ch} (mod modAFInput) [RX monitor left active]")
+        print("Press SPACE to toggle TX Audio input, 'q' or Ctrl+C to exit.")
 
     tx_active = False
     try:
@@ -219,7 +247,7 @@ def main():
             if ch == " ":
                 tx_active = not tx_active
                 try:
-                    apply_ptt_state(tx_active, rx_ds, rx_ch, tx_ds, tx_ch, args.channel_hint, args.verbose)
+                    apply_ptt_state(tx_active, rx_ds, rx_ch, tx_ds, tx_ch, args.channel_hint, args.mute_rx, args.verbose)
                 except Exception as e:
                     print(f"\n[{now_ts()}] [ERROR] Failed to toggle audio: {e}")
             elif ch.lower() == "q":
