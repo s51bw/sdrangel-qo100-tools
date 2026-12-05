@@ -2,7 +2,8 @@
 """
 General Rx/Tx frequency and offset synchronizer for SDRangel.
 
-- Auto-discovers Rx / Tx device sets and demod / mod channels (with CLI overrides).
+- Auto-discovers active Rx / Tx device sets and demod / mod channels (with CLI overrides).
+- Gracefully waits when SDRangel is not started or Rx/Tx devices/channels are not opened yet.
 - Mirrors Rx channel inputFrequencyOffset -> Tx channel inputFrequencyOffset (with optional --offset).
 - Aligns R1 device centerFrequency to R0 device centerFrequency (checking settings, then report).
 """
@@ -18,6 +19,10 @@ SDRANGEL_PORT = 8091
 SYNC_DELAY = 0.3
 RECONNECT_DELAY = 10
 REQUEST_TIMEOUT = 5
+
+
+class SetupNotReadyError(Exception):
+    """Raised when SDRangel is reachable, but expected Rx/Tx devices or channels are not open yet."""
 
 
 def now_ts() -> str:
@@ -40,12 +45,20 @@ def patch_json(path: str, payload: dict):
     return r.json()
 
 
+def is_active_sampling_device(sampling_dev) -> bool:
+    """Return True only if samplingDevice represents an opened hardware/file device."""
+    if not isinstance(sampling_dev, dict) or not sampling_dev:
+        return False
+    hw_type = sampling_dev.get("hwType") or sampling_dev.get("deviceHwType")
+    return isinstance(hw_type, str) and len(hw_type.strip()) > 0
+
+
 def fetch_devicesets_map(verbose: bool = False):
     """
     Query /sdrangel/devicesets and return:
-      - rx_indices: list of Rx device set indices
-      - tx_indices: list of Tx device set indices
-      - sets_by_idx: dict mapping deviceSet index -> entry dict (includes 'channels')
+      - rx_indices: list of active Rx device set indices
+      - tx_indices: list of active Tx device set indices
+      - sets_by_idx: dict mapping deviceSet index -> entry dict
     """
     data = get_json("/sdrangel/devicesets")
     rx_sets = []
@@ -62,15 +75,25 @@ def fetch_devicesets_map(verbose: bool = False):
         ds_index = entry.get("index", idx)
         sets_by_idx[ds_index] = entry
         sampling_dev = entry.get("samplingDevice")
-        direction = sampling_dev.get("direction") if isinstance(sampling_dev, dict) else None
+        if not is_active_sampling_device(sampling_dev):
+            continue
+        direction = sampling_dev.get("direction")
         if direction == 1:
             tx_sets.append(ds_index)
-        else:
+        elif direction == 0:
             rx_sets.append(ds_index)
 
     if verbose:
-        print(f"[{now_ts()}] Discovered device sets -> Rx: {rx_sets}, Tx: {tx_sets}")
+        print(f"[{now_ts()}] Active device sets -> Rx: {rx_sets}, Tx: {tx_sets}")
     return rx_sets, tx_sets, sets_by_idx
+
+
+def ensure_device_set_ready(device_set: int, sets_by_idx: dict, label: str) -> None:
+    entry = sets_by_idx.get(device_set)
+    if not isinstance(entry, dict):
+        raise SetupNotReadyError(f"{label} deviceSet {device_set} does not exist yet")
+    if not is_active_sampling_device(entry.get("samplingDevice")):
+        raise SetupNotReadyError(f"{label} deviceSet {device_set} has no device opened yet")
 
 
 def find_channel_settings_key(channel_json: dict, role: str = "demod", kind_hint: str = "ssb"):
@@ -98,12 +121,17 @@ def find_channel_settings_key(channel_json: dict, role: str = "demod", kind_hint
 
 def discover_channel(device_set: int, sets_by_idx: dict, role: str = "demod", kind_hint: str = "ssb") -> int:
     """
-    Find a matching channel index inside a device set using the channel list from /sdrangel/devicesets
-    (or /sdrangel/deviceset/{device_set}), falling back to probing channel settings.
+    Find a matching channel index inside an active device set.
+    Raises SetupNotReadyError if no matching channel is open yet.
     """
     entry = sets_by_idx.get(device_set)
     if not isinstance(entry, dict) or "channels" not in entry:
-        entry = get_json(f"/sdrangel/deviceset/{device_set}")
+        try:
+            entry = get_json(f"/sdrangel/deviceset/{device_set}")
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                raise SetupNotReadyError(f"deviceSet {device_set} not available yet")
+            raise
 
     channels = entry.get("channels") if isinstance(entry, dict) else None
     role_part = role.lower()
@@ -134,18 +162,7 @@ def discover_channel(device_set: int, sets_by_idx: dict, role: str = "demod", ki
             if find_channel_settings_key(ch_json, role=role, kind_hint=kind_hint) is not None:
                 return ch_idx
 
-    # Fallback: probe sequential channel indices 0..15 until 404
-    for ch_idx in range(16):
-        try:
-            ch_json = get_json(f"/sdrangel/deviceset/{device_set}/channel/{ch_idx}/settings")
-        except requests.HTTPError as e:
-            if e.response is not None and e.response.status_code == 404:
-                break
-            raise
-        if find_channel_settings_key(ch_json, role=role, kind_hint=kind_hint) is not None:
-            return ch_idx
-
-    raise KeyError(f"No {role} channel with inputFrequencyOffset found in deviceSet {device_set}")
+    raise SetupNotReadyError(f"No {role} channel ({kind_hint}) opened in deviceSet {device_set} yet")
 
 
 def find_center_freq_container(dev_data: dict):
@@ -202,17 +219,17 @@ def get_device_center_frequency(device_set: int):
     if freq is not None:
         return freq, dev_settings
 
-    raise KeyError(f"Cannot find centerFrequency in settings or report for deviceSet {device_set}")
+    raise SetupNotReadyError(f"centerFrequency not available yet for deviceSet {device_set}")
 
 
 def get_rx_shift(device_set: int, channel: int):
     data = get_json(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
     demod_key = find_channel_settings_key(data, role="demod", kind_hint="ssb")
     if demod_key is None:
-        raise KeyError(f"Cannot find demod settings in deviceSet {device_set} channel {channel}")
+        raise SetupNotReadyError(f"Demod settings not ready in deviceSet {device_set} channel {channel}")
     settings = data[demod_key]
     if "inputFrequencyOffset" not in settings:
-        raise KeyError(f"inputFrequencyOffset not in {demod_key}")
+        raise SetupNotReadyError(f"inputFrequencyOffset not in {demod_key}")
     return settings["inputFrequencyOffset"]
 
 
@@ -220,7 +237,7 @@ def set_tx_shift_if_changed(device_set: int, channel: int, shift_hz: int, deadba
     data = get_json(f"/sdrangel/deviceset/{device_set}/channel/{channel}/settings")
     mod_key = find_channel_settings_key(data, role="mod", kind_hint="ssb")
     if mod_key is None:
-        raise KeyError(f"Cannot find mod settings in deviceSet {device_set} channel {channel}")
+        raise SetupNotReadyError(f"Mod settings not ready in deviceSet {device_set} channel {channel}")
     settings = data[mod_key]
     current = settings.get("inputFrequencyOffset")
 
@@ -239,12 +256,12 @@ def set_tx_shift_if_changed(device_set: int, channel: int, shift_hz: int, deadba
 
 def set_device_center_frequency_if_changed(device_set: int, target_freq, deadband_hz: int = 0, verbose: bool = False) -> bool:
     if target_freq is None:
-        raise ValueError("Target centerFrequency is None")
+        raise SetupNotReadyError("Target centerFrequency is None")
 
     dev_settings = get_json(f"/sdrangel/deviceset/{device_set}/device/settings")
     wrapper_key, container = find_center_freq_container(dev_settings)
     if container is None:
-        raise KeyError(f"Cannot find centerFrequency settings container for deviceSet {device_set}")
+        raise SetupNotReadyError(f"centerFrequency not available yet for deviceSet {device_set}")
 
     current = container.get("centerFrequency")
     if current is None or abs(current - target_freq) > deadband_hz:
@@ -264,9 +281,27 @@ def set_device_center_frequency_if_changed(device_set: int, target_freq, deadban
 def resolve_targets(args, verbose: bool = False):
     rx_sets, tx_sets, sets_by_idx = fetch_devicesets_map(verbose=verbose)
 
-    r0_ds = args.r0_device_set if args.r0_device_set is not None else (rx_sets[0] if rx_sets else 0)
-    t1_ds = args.t1_device_set if args.t1_device_set is not None else (tx_sets[0] if tx_sets else (1 if r0_ds == 0 else 0))
-    r1_ds = args.r1_device_set if args.r1_device_set is not None else t1_ds
+    if args.r0_device_set is not None:
+        r0_ds = args.r0_device_set
+        ensure_device_set_ready(r0_ds, sets_by_idx, "R0")
+    else:
+        if not rx_sets:
+            raise SetupNotReadyError("No active Rx device set opened yet")
+        r0_ds = rx_sets[0]
+
+    if args.t1_device_set is not None:
+        t1_ds = args.t1_device_set
+        ensure_device_set_ready(t1_ds, sets_by_idx, "T1")
+    else:
+        if not tx_sets:
+            raise SetupNotReadyError("No active Tx device set opened yet")
+        t1_ds = tx_sets[0]
+
+    if args.r1_device_set is not None:
+        r1_ds = args.r1_device_set
+        ensure_device_set_ready(r1_ds, sets_by_idx, "R1")
+    else:
+        r1_ds = t1_ds
 
     r0_ch = args.r0_channel if args.r0_channel is not None else discover_channel(r0_ds, sets_by_idx, role="demod", kind_hint=args.channel_hint)
     t1_ch = args.t1_channel if args.t1_channel is not None else discover_channel(t1_ds, sets_by_idx, role="mod", kind_hint=args.channel_hint)
@@ -298,34 +333,66 @@ def run_once(targets, offset_hz: int = 0, deadband_hz: int = 0, verbose: bool = 
 
 def main_loop(args):
     targets = None
+    last_status = None
     try:
         while True:
             try:
                 if targets is None:
                     targets = resolve_targets(args, verbose=args.verbose)
-                    if args.verbose:
-                        r0_ds, r0_ch, r1_ds, t1_ds, t1_ch = targets
-                        print(f"[{now_ts()}] Active mapping: R0={r0_ds}:{r0_ch}, R1={r1_ds}, T1={t1_ds}:{t1_ch}")
+                    r0_ds, r0_ch, r1_ds, t1_ds, t1_ch = targets
+                    print(f"[{now_ts()}] Sync active: R0={r0_ds}:{r0_ch}, R1={r1_ds}, T1={t1_ds}:{t1_ch}")
+                    last_status = "active"
 
                 run_once(targets, offset_hz=args.offset, deadband_hz=args.deadband, verbose=args.verbose)
                 if args.once:
                     return
                 time.sleep(args.delay)
-            except (requests.ConnectionError, requests.Timeout) as e:
+
+            except SetupNotReadyError as e:
                 targets = None
-                print(f"[ERROR] SDRangel unreachable: {e}. Retrying in {RECONNECT_DELAY} s...")
+                msg = f"Waiting for SDRangel setup: {e}"
+                if msg != last_status:
+                    print(f"[{now_ts()}] {msg}. Checking every {RECONNECT_DELAY} s...")
+                    last_status = msg
+                if args.once:
+                    return
                 time.sleep(RECONNECT_DELAY)
+
+            except (requests.ConnectionError, requests.Timeout):
+                targets = None
+                msg = f"SDRangel unreachable at {SDRANGEL_HOST}:{SDRANGEL_PORT}"
+                if msg != last_status:
+                    print(f"[{now_ts()}] {msg}. Retrying every {RECONNECT_DELAY} s...")
+                    last_status = msg
+                if args.once:
+                    return
+                time.sleep(RECONNECT_DELAY)
+
             except requests.HTTPError as e:
                 targets = None
                 status = e.response.status_code if e.response is not None else None
-                text = e.response.text if e.response is not None else None
-                req_url = e.response.url if e.response is not None else ""
-                print(f"[ERROR] HTTP {status} on {req_url}: {text}. Retrying in {RECONNECT_DELAY} s...")
+                if status == 404:
+                    msg = "Waiting for SDRangel setup: device or channel closed/not ready (HTTP 404)"
+                    if msg != last_status:
+                        print(f"[{now_ts()}] {msg}. Checking every {RECONNECT_DELAY} s...")
+                        last_status = msg
+                else:
+                    text = e.response.text if e.response is not None else None
+                    req_url = e.response.url if e.response is not None else ""
+                    print(f"[{now_ts()}] [ERROR] HTTP {status} on {req_url}: {text}. Retrying in {RECONNECT_DELAY} s...")
+                    last_status = None
+                if args.once:
+                    return
                 time.sleep(RECONNECT_DELAY)
+
             except Exception as e:
                 targets = None
-                print(f"[ERROR] Unexpected error: {e}. Retrying in {RECONNECT_DELAY} s...")
+                last_status = None
+                print(f"[{now_ts()}] [ERROR] Unexpected error: {e}. Retrying in {RECONNECT_DELAY} s...")
+                if args.once:
+                    return
                 time.sleep(RECONNECT_DELAY)
+
     except KeyboardInterrupt:
         print("\nStopped by user")
 
