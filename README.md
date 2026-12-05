@@ -26,10 +26,67 @@ On each sync cycle (`--delay`, default `0.3s`):
 - `requests` library (`pip install requests` or `sudo apt install python3-requests`)
 - SDRangel running with its Web REST API enabled (default `http://localhost:8091`)
 
-## Usage
+# sdrangel-rxtx-sync
 
-Run a single sync pass with verbose logging to verify discovery and mapping:
+Synchronizes Rx and Tx tuning in **SDRangel** (tested with SDRangel 8.2.0+):
+
+- Mirrors Rx `inputFrequencyOffset` to Tx `inputFrequencyOffset` (with optional fixed `--offset` in Hz).
+- Aligns the secondary/Tx device set (`R1`) `centerFrequency` to the primary Rx device set (`R0`) `centerFrequency`.
+- Auto-discovers Rx/Tx device sets and channels from `/sdrangel/devicesets`, with optional CLI overrides.
+
+## Examples
+
+Run a single sync pass with verbose output:
 
 ```bash
 python3 rxtxsync.py --once --verbose
+```
+
+Run continuously in the foreground:
+
+```bash
+python3 rxtxsync.py --verbose
+```
+
+Mirror Rx shift to Tx with a fixed `+800 Hz` offset and ignore `<= 5 Hz` jitter:
+
+```bash
+python3 rxtxsync.py --offset 800 --deadband 5 --verbose
+```
+
+Override device set and channel indices explicitly:
+
+```bash
+python3 rxtxsync.py --r0-device-set 0 --r0-channel 0 --r1-device-set 1 --t1-device-set 1 --t1-channel 0 --verbose
+```
+
+Target non-SSB channels that expose `inputFrequencyOffset`:
+
+```bash
+python3 rxtxsync.py --channel-hint nfm --verbose
+```
+
+Connect to SDRangel on a remote host or custom REST API port:
+
+```bash
+python3 rxtxsync.py --host 192.168.1.50 --port 8091 --verbose
+```
+
+## CLI Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--offset` | `0` | Fixed Hz offset added to Rx shift before applying to Tx |
+| `--deadband` | `0` | Ignore changes smaller than or equal to this many Hz |
+| `--host` | `localhost` | SDRangel REST API host |
+| `--port` | `8091` | SDRangel REST API port |
+| `--delay` | `0.3` | Polling interval in seconds between sync cycles |
+| `--r0-device-set` | auto | Override reference Rx device set index |
+| `--r0-channel` | auto | Override Rx demodulator channel index |
+| `--r1-device-set` | auto | Override device set index whose center frequency aligns to `R0` |
+| `--t1-device-set` | auto | Override Tx device set index |
+| `--t1-channel` | auto | Override Tx modulator channel index |
+| `--channel-hint` | `ssb` | Preferred channel type substring during auto-discovery |
+| `--once` | `false` | Run one sync iteration and exit |
+| `--verbose` | `false` | Print detailed discovery, status, and update logs |
 
