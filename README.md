@@ -26,14 +26,6 @@ On each sync cycle (`--delay`, default `0.3s`):
 - `requests` library (`pip install requests` or `sudo apt install python3-requests`)
 - SDRangel running with its Web REST API enabled (default `http://localhost:8091`)
 
-# sdrangel-rxtx-sync
-
-Synchronizes Rx and Tx tuning in **SDRangel** (tested with SDRangel 8.2.0+):
-
-- Mirrors Rx `inputFrequencyOffset` to Tx `inputFrequencyOffset` (with optional fixed `--offset` in Hz).
-- Aligns the secondary/Tx device set (`R1`) `centerFrequency` to the primary Rx device set (`R0`) `centerFrequency`.
-- Auto-discovers Rx/Tx device sets and channels from `/sdrangel/devicesets`, with optional CLI overrides.
-
 ## Examples
 
 Run a single sync pass with verbose output:
