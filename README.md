@@ -86,7 +86,7 @@ python3 rxtxsync.py --host 192.168.1.50 --port 8091 --verbose
 
 ## Keyboard PTT Audio Toggle (`ptt.py`)
 
-`ptt.py` provides a lightweight terminal-based Push-To-Talk (PTT) toggle for full-duplex SSB operation in SDRangel using the **SPACE** key.
+`ptt.py` provides a lightweight terminal-based Push-To-Talk (PTT) toggle for SSB operation in SDRangel using the **SPACE** key.
 
 ### How It Toggles
 
@@ -129,3 +129,7 @@ Connect to SDRangel on a remote host or custom port:
 | `--channel-hint` | `ssb` | Preferred channel type substring during auto-discovery |
 | `--verbose` | `false` | Print detailed REST `PATCH` logs on each toggle |
 Commit and Push
+
+## Acknowledgments
+
+Developed for SDRangel QO-100 operation, with assistance from Gemini for scripting and documentation.
