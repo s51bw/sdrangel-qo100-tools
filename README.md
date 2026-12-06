@@ -148,3 +148,7 @@ aseqdump -p "XIAO_ESP32S3"
 | `--tx-channel` | auto | Override Tx modulator channel index |
 | `--channel-hint` | `ssb` | Preferred channel type substring during auto-discovery |
 | `--verbose` | `false` | Print detailed REST PATCH logs |
+
+## Acknowledgment
+Developed with assistance from Gemini AI.
+
